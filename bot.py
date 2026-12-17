@@ -1,0 +1,448 @@
+import os, re, json, sqlite3, asyncio, logging
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from pathlib import Path
+
+import aiohttp
+import pandas as pd
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+
+BASE = Path(__file__).resolve().parent
+DB_PATH = os.getenv('DB_PATH', str(BASE / 'data' / 'bot.db'))
+TOKEN = os.getenv('BALE_BOT_TOKEN', '').strip()
+ADMIN_IDS = {int(x.strip()) for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip().isdigit()}
+TZ = ZoneInfo(os.getenv('TIMEZONE', 'Asia/Tehran'))
+API = 'https://tapi.bale.ai/bot'
+PAGE_SIZE = 8
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+
+
+def load_data():
+    salons_df = pd.read_excel(BASE / 'saloons.ods', engine='odf').fillna('')
+    stations_df = pd.read_excel(BASE / 'stations.ods', engine='odf').fillna('')
+    stops_df = pd.read_excel(BASE / 'stop.ods', engine='odf').fillna('')
+    salons_df.columns = [str(x).strip() for x in salons_df.columns]
+    stations_df.columns = [str(x).strip() for x in stations_df.columns]
+    stops_df.columns = [str(x).strip() for x in stops_df.columns]
+    salons = [{'code': str(int(r['کد سالن'])), 'name': str(r['نام سالن']).strip()} for _, r in salons_df.iterrows()]
+    stations = []
+    for _, r in stations_df.iterrows():
+        code = str(int(r['کد محل']))
+        salon_station_code = str(int(r['کد سالن محل']))
+        # In the supplied file, 101..110 map to salon 1 and 201..207 to salon 2.
+        salon_code = salon_station_code[0]
+        stations.append({'code': code, 'salon_code': salon_code,
+                         'station_code': salon_station_code,
+                         'name': str(r['نام محل']).strip()})
+    stops = [{'code': str(int(r['کد توقف'])), 'name': str(r['علت توقف']).strip()} for _, r in stops_df.iterrows()]
+    return salons, stations, stops
+
+SALONS, STATIONS, STOPS = load_data()
+
+
+def db():
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init_db():
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    with db() as c:
+        c.execute('''CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, full_name TEXT, phone TEXT, authorized INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, full_name TEXT NOT NULL,
+            phone TEXT NOT NULL, salon_code TEXT NOT NULL, salon_name TEXT NOT NULL,
+            station_code TEXT NOT NULL, station_source_code TEXT NOT NULL, station_name TEXT NOT NULL,
+            stop_code TEXT NOT NULL, stop_name TEXT NOT NULL, created_at TEXT NOT NULL)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS states (user_id INTEGER PRIMARY KEY, state TEXT, payload TEXT)''')
+
+        # Add order_id column to old databases if it does not exist
+        c.execute("ALTER TABLE reports ADD COLUMN order_id TEXT")
+
+
+
+def get_state(uid):
+    with db() as c:
+        r = c.execute('SELECT state,payload FROM states WHERE user_id=?', (uid,)).fetchone()
+    return (r['state'], json.loads(r['payload'] or '{}')) if r else (None, {})
+
+
+def set_state(uid, state, payload=None):
+    with db() as c:
+        c.execute('INSERT INTO states(user_id,state,payload) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state,payload=excluded.payload',
+                  (uid, state, json.dumps(payload or {}, ensure_ascii=False)))
+
+
+def clear_state(uid):
+    with db() as c: c.execute('DELETE FROM states WHERE user_id=?', (uid,))
+
+
+def is_authorized(uid):
+    if uid in ADMIN_IDS: return True
+    with db() as c:
+        r = c.execute('SELECT authorized FROM users WHERE user_id=?', (uid,)).fetchone()
+    return bool(r and r['authorized'])
+
+
+class Bale:
+    def __init__(self, token): self.token, self.session, self.offset = token, None, 0
+    async def start(self): self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70))
+    async def close(self):
+        if self.session: await self.session.close()
+    async def call(self, method, data=None, files=None):
+        url = f'{API}{self.token}/{method}'
+        if files:
+            async with self.session.post(url, data=data) as r: result = await r.json()
+        elif data is not None:
+            async with self.session.post(url, json=data) as r: result = await r.json()
+        else:
+            async with self.session.get(url) as r: result = await r.json()
+        if not result.get('ok'):
+            raise RuntimeError(f'{method}: {result}')
+        return result.get('result')
+    async def send(self, chat_id, text, markup=None):
+        p = {'chat_id': chat_id, 'text': text}
+        if markup: p['reply_markup'] = markup
+        return await self.call('sendMessage', p)
+    async def doc(self, chat_id, path, caption):
+        form = aiohttp.FormData()
+        form.add_field('chat_id', str(chat_id))
+        form.add_field('caption', caption)
+        with open(path, 'rb') as f:
+            form.add_field('document', f, filename=Path(path).name,
+                           content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            async with self.session.post(f'{API}{self.token}/sendDocument', data=form) as r:
+                result = await r.json()
+        if not result.get('ok'): raise RuntimeError(f'sendDocument: {result}')
+        return result.get('result')
+
+
+def inline(items, prefix, page=0):
+    start = page * PAGE_SIZE
+    chunk = items[start:start + PAGE_SIZE]
+    rows = [[{'text': x['name'][:60], 'callback_data': f'{prefix}:{x["code"]}'}] for x in chunk]
+    nav = []
+    if page > 0: nav.append({'text': '⬅️ قبلی', 'callback_data': f'page:{prefix}:{page-1}'})
+    if start + PAGE_SIZE < len(items): nav.append({'text': 'بعدی ➡️', 'callback_data': f'page:{prefix}:{page+1}'})
+    if nav: rows.append(nav)
+    rows.append([{'text': '❌ انصراف', 'callback_data': 'cancel'}])
+    return {'inline_keyboard': rows}
+
+
+def create_excel(path):
+    with db() as c:
+        rows = c.execute('SELECT * FROM reports ORDER BY id').fetchall()
+    wb = Workbook(); ws = wb.active; ws.title = 'گزارش توقف'
+    headers = ['ردیف','شناسه کاربر','نام و نام خانوادگی','شماره تلفن','کد سالن','نام سالن',
+               'کد ایستگاه','کد سالن محل در فایل مبنا','نام ایستگاه','کد توقف','علت توقف','Order ID','تاریخ و ساعت ثبت']
+    ws.append(headers)
+    for i, r in enumerate(rows, 1):
+       ws.append([
+        i,
+        r['user_id'],
+        r['full_name'],
+        r['phone'],
+        r['salon_code'],
+        r['salon_name'],
+        r['station_code'],
+        r['station_source_code'],
+        r['station_name'],
+        r['stop_code'],
+        r['stop_name'],
+        r['order_id'] or '',
+        r['created_at']
+        ])
+
+    ws.freeze_panes = 'A2'; ws.auto_filter.ref = ws.dimensions
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color='FFFFFF'); cell.fill = PatternFill('solid', fgColor='1F4E78')
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+    for col in ws.columns:
+        letter = get_column_letter(col[0].column)
+        width = min(max(max(len(str(x.value or '')) for x in col) + 3, 12), 42)
+        ws.column_dimensions[letter].width = width
+    for row in ws.iter_rows(min_row=2):
+        for cell in row: cell.alignment = Alignment(horizontal='right')
+    wb.save(path)
+    return len(rows)
+
+
+async def begin(bot, chat_id, uid):
+    if not is_authorized(uid):
+        with db() as c:
+            c.execute('INSERT INTO users(user_id,authorized,created_at) VALUES(?,0,?) ON CONFLICT(user_id) DO NOTHING',
+                      (uid, datetime.now(TZ).isoformat(timespec='seconds')))
+        await bot.send(chat_id, f'⛔ دسترسی شما هنوز فعال نشده است.\nشناسه کاربری شما: `{uid}`\nاین شناسه را برای مدیر ربات بفرستید تا دسترسی شما را فعال کند.')
+        return
+    with db() as c: user = c.execute('SELECT full_name,phone FROM users WHERE user_id=?', (uid,)).fetchone()
+    if user and user['full_name'] and user['phone']:
+        set_state(uid, 'salon', {})
+        await show_salons(bot, chat_id)
+    else:
+        set_state(uid, 'name', {})
+        await bot.send(chat_id, 'سلام! برای ثبت گزارش، لطفاً نام و نام خانوادگی خود را وارد کنید.')
+
+async def show_salons(bot, chat_id):
+    await bot.send(chat_id, '🏭 ابتدا سالن موردنظر را انتخاب کنید:', inline(SALONS, 'salon'))
+
+def save_report(uid, payload, order_id=None):
+    with db() as c:
+        user = c.execute(
+            'SELECT full_name, phone FROM users WHERE user_id=?',
+            (uid,)
+        ).fetchone()
+
+        if not user or not user['full_name'] or not user['phone']:
+            return None
+
+        now = datetime.now(TZ).isoformat(sep=' ', timespec='seconds')
+
+        c.execute('''
+            INSERT INTO reports(
+                user_id, full_name, phone,
+                salon_code, salon_name,
+                station_code, station_source_code, station_name,
+                stop_code, stop_name, order_id, created_at
+            )
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        ''', (
+            uid,
+            user['full_name'],
+            user['phone'],
+            payload['salon_code'],
+            payload['salon_name'],
+            payload['station_code'],
+            payload['station_source_code'],
+            payload['station_name'],
+            payload['stop_code'],
+            payload['stop_name'],
+            order_id,
+            now
+        ))
+
+    return user, now
+
+async def handle_message(bot, msg):
+    chat_id = msg['chat']['id']; sender = msg.get('from', {}); uid = sender.get('id')
+    if uid is None: return
+    text = (msg.get('text') or '').strip()
+    if text.startswith('/start'):
+        await begin(bot, chat_id, uid); return
+    if text == '/id':
+        await bot.send(chat_id, f'شناسه کاربری شما: `{uid}`'); return
+    if text.startswith('/adduser') and uid in ADMIN_IDS:
+        parts = text.split()
+        if len(parts) != 2 or not parts[1].isdigit():
+            await bot.send(chat_id, 'روش استفاده: /adduser شناسه_کاربر'); return
+        target = int(parts[1])
+        with db() as c:
+            c.execute('INSERT INTO users(user_id,authorized,created_at) VALUES(?,1,?) ON CONFLICT(user_id) DO UPDATE SET authorized=1',
+                      (target, datetime.now(TZ).isoformat(timespec='seconds')))
+        await bot.send(chat_id, f'✅ دسترسی کاربر {target} فعال شد.'); return
+    if text.startswith('/deluser') and uid in ADMIN_IDS:
+        parts = text.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            with db() as c: c.execute('UPDATE users SET authorized=0 WHERE user_id=?', (int(parts[1]),))
+            await bot.send(chat_id, 'دسترسی کاربر غیرفعال شد.')
+        else: await bot.send(chat_id, 'روش استفاده: /deluser شناسه_کاربر')
+        return
+    if text == '/export' and uid in ADMIN_IDS:
+        path = BASE / 'reports_export.xlsx'; count = create_excel(path)
+        await bot.doc(chat_id, path, f'📊 خروجی گزارش‌ها | تعداد رکورد: {count}')
+        return
+    if text == '/cancel':
+        clear_state(uid); await bot.send(chat_id, 'عملیات لغو شد. برای شروع دوباره /start را بزنید.'); return
+    if not is_authorized(uid):
+        await bot.send(chat_id, 'شما مجاز به استفاده از این ربات نیستید.'); return
+    state, payload = get_state(uid)
+    if state == 'name':
+        if len(text) < 3:
+            await bot.send(chat_id, 'نام و نام خانوادگی معتبر وارد کنید.'); return
+        with db() as c:
+            c.execute('INSERT INTO users(user_id,full_name,authorized,created_at) VALUES(?,?,1,?) ON CONFLICT(user_id) DO UPDATE SET full_name=excluded.full_name',
+                      (uid, text, datetime.now(TZ).isoformat(timespec='seconds')))
+        set_state(uid, 'phone', {})
+        await bot.send(chat_id, 'حالا شماره تلفن خود را با دکمه زیر ارسال کنید.',
+                        {'keyboard': [[{'text':'📱 ارسال شماره تلفن', 'request_contact': True}]], 'resize_keyboard': True, 'one_time_keyboard': True})
+        return
+    if state == 'phone':
+        contact = msg.get('contact')
+        if not contact or (contact.get('user_id') is not None and int(contact['user_id']) != int(uid)):
+            await bot.send(chat_id, 'لطفاً شماره خودتان را با دکمه «ارسال شماره تلفن» به اشتراک بگذارید.'); return
+        phone = contact.get('phone_number', '').strip()
+        if not phone:
+            await bot.send(chat_id, 'شماره تلفن دریافت نشد؛ دوباره تلاش کنید.'); return
+        with db() as c: c.execute('UPDATE users SET phone=? WHERE user_id=?', (phone, uid))
+        set_state(uid, 'salon', {})
+        await show_salons(bot, chat_id); return
+
+
+    if state == 'order_id':
+        order_id = text.strip()
+
+        if not order_id:
+            await bot.send(chat_id, 'لطفاً یک Order ID معتبر وارد کنید.')
+            return
+
+        if len(order_id) > 100:
+            await bot.send(chat_id, 'Order ID نباید بیشتر از ۱۰۰ کاراکتر باشد.')
+            return
+
+        result = save_report(uid, payload, order_id)
+
+        if not result:
+            await bot.send(chat_id, 'اطلاعات هویتی کامل نیست. /start')
+            clear_state(uid)
+            return
+
+        user, now = result
+        clear_state(uid)
+
+        await bot.send(
+            chat_id,
+            f'✅ گزارش با موفقیت ثبت شد.'
+            f'\n\nنام: {user["full_name"]}'
+            f'\nسالن: {payload["salon_name"]}'
+            f'\nایستگاه: {payload["station_name"]}'
+            f'\nعلت توقف: {payload["stop_name"]}'
+            f'\nOrder ID: {order_id}'
+            f'\nتاریخ ثبت: {now}'
+            f'\n\nبرای ثبت گزارش جدید /start را بزنید.'
+        )
+        return
+
+
+
+
+
+
+async def handle_callback(bot, cq):
+    data = cq.get('data', ''); msg = cq.get('message', {}); chat_id = msg.get('chat', {}).get('id'); uid = cq.get('from', {}).get('id')
+    if not chat_id or uid is None: return
+    try: await bot.call('answerCallbackQuery', {'callback_query_id': cq['id']})
+    except Exception: pass
+    if data == 'cancel':
+        clear_state(uid); await bot.send(chat_id, 'عملیات لغو شد. برای شروع دوباره /start را بزنید.'); return
+    if not is_authorized(uid):
+        await bot.send(chat_id, 'دسترسی شما فعال نیست.'); return
+    if data.startswith('page:'):
+        _, kind, p = data.split(':'); page = int(p)
+        items = SALONS if kind == 'salon' else [x for x in STATIONS if x['salon_code'] == get_state(uid)[1].get('salon_code')] if kind == 'station' else STOPS
+        await bot.send(chat_id, {'salon':'🏭 سالن را انتخاب کنید:', 'station':'🚉 ایستگاه را انتخاب کنید:', 'stop':'⚠️ علت توقف را انتخاب کنید:'}[kind], inline(items, kind, page)); return
+    state, payload = get_state(uid)
+
+    # User wants to enter Order ID
+    if data == 'orderid:yes' and state == 'order_id_choice':
+         set_state(uid, 'order_id', payload)
+
+         await bot.send(
+	        chat_id,
+	        '📝 لطفاً Order ID را وارد کنید:'
+         )
+         return
+
+
+
+    # User skips Order ID
+    if data == 'orderid:no' and state == 'order_id_choice':
+        result = save_report(uid, payload, None)
+
+        if not result:
+            await bot.send(chat_id, 'اطلاعات هویتی کامل نیست. /start')
+            clear_state(uid)
+            return
+
+        user, now = result
+        clear_state(uid)
+
+        await bot.send(
+            chat_id,
+            f'✅ گزارش با موفقیت ثبت شد.'
+            f'\n\nنام: {user["full_name"]}'
+            f'\nسالن: {payload["salon_name"]}'
+            f'\nایستگاه: {payload["station_name"]}'
+            f'\nعلت توقف: {payload["stop_name"]}'
+            f'\nOrder ID: ثبت نشده'
+            f'\nتاریخ ثبت: {now}'
+            f'\n\nبرای ثبت گزارش جدید /start را بزنید.'
+        )
+        return
+
+
+    if data.startswith('salon:') and state == 'salon':
+        code = data.split(':',1)[1]; item = next((x for x in SALONS if x['code']==code), None)
+        if not item: return
+        payload.update(salon_code=item['code'], salon_name=item['name']); set_state(uid, 'station', payload)
+        items = [x for x in STATIONS if x['salon_code'] == code]
+        if not items:
+            await bot.send(chat_id, 'برای این سالن در فایل stations هیچ ایستگاهی پیدا نشد.'); return
+        await bot.send(chat_id, f'✅ سالن: {item["name"]}\nحالا ایستگاه را انتخاب کنید:', inline(items, 'station')); return
+    if data.startswith('station:') and state == 'station':
+        code = data.split(':',1)[1]; item = next((x for x in STATIONS if x['code']==code and x['salon_code']==payload.get('salon_code')), None)
+        if not item: return
+        payload.update(station_code=item['code'], station_source_code=item['station_code'], station_name=item['name']); set_state(uid, 'stop', payload)
+        await bot.send(chat_id, f'✅ ایستگاه: {item["name"]}\nحالا علت توقف را انتخاب کنید:', inline(STOPS, 'stop')); return
+
+
+    if data.startswith('stop:') and state == 'stop':
+        code = data.split(':', 1)[1]
+        item = next((x for x in STOPS if x['code'] == code), None)
+
+        if not item:
+            return
+
+        payload.update(
+            stop_code=item['code'],
+            stop_name=item['name']
+        )
+
+        set_state(uid, 'order_id_choice', payload)
+
+        keyboard = {
+            'inline_keyboard': [
+                [
+                    {'text': '✅ بله، وارد می‌کنم', 'callback_data': 'orderid:yes'},
+                    {'text': '⏭ بدون Order ID', 'callback_data': 'orderid:no'}
+                ]
+            ]
+        }
+
+        await bot.send(
+            chat_id,
+            '📋 آیا مایل هستید Order ID را وارد کنید؟',
+            keyboard
+        )
+        return
+
+
+
+async def main():
+    if not TOKEN:
+        raise SystemExit('خطا: مقدار BALE_BOT_TOKEN در فایل .env تنظیم نشده است.')
+    init_db(); bot = Bale(TOKEN); await bot.start()
+    try:
+        me = await bot.call('getMe')
+        logging.info('Bot connected: %s', me)
+        while True:
+            try:
+                updates = await bot.call('getUpdates', {'offset': bot.offset, 'timeout': 50, 'limit': 100}) or []
+                for upd in updates:
+                    bot.offset = upd['update_id'] + 1
+                    try:
+                        if 'message' in upd: await handle_message(bot, upd['message'])
+                        elif 'callback_query' in upd: await handle_callback(bot, upd['callback_query'])
+                    except Exception:
+                        logging.exception('Update processing failed')
+            except Exception:
+                logging.exception('Polling failed; retrying in 4 seconds')
+                await asyncio.sleep(4)
+    finally: await bot.close()
+
+if __name__ == '__main__':
+    try: asyncio.run(main())
+    except KeyboardInterrupt: print('Bot stopped.')

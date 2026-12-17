@@ -1,0 +1,27 @@
+.env
+__pycache__/
+*.pyc
+bot.db
+reports_export.xlsx
+# Secrets
+.env
+
+# Database and user data
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Backup files
+*.backup
+*.bak
+
+# IDE
+.vscode/
+.idea/
