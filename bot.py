@@ -55,14 +55,20 @@ def init_db():
             user_id INTEGER PRIMARY KEY, full_name TEXT, phone TEXT, authorized INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL)''')
         c.execute('''CREATE TABLE IF NOT EXISTS reports (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, full_name TEXT NOT NULL,
-            phone TEXT NOT NULL, salon_code TEXT NOT NULL, salon_name TEXT NOT NULL,
-            station_code TEXT NOT NULL, station_source_code TEXT NOT NULL, station_name TEXT NOT NULL,
-            stop_code TEXT NOT NULL, stop_name TEXT NOT NULL, created_at TEXT NOT NULL)''')
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    full_name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    salon_code TEXT NOT NULL,
+    salon_name TEXT NOT NULL,
+    station_code TEXT NOT NULL,
+    station_source_code TEXT NOT NULL,
+    station_name TEXT NOT NULL,
+    stop_code TEXT NOT NULL,
+    stop_name TEXT NOT NULL,
+    order_id TEXT,
+    created_at TEXT NOT NULL)''')
         c.execute('''CREATE TABLE IF NOT EXISTS states (user_id INTEGER PRIMARY KEY, state TEXT, payload TEXT)''')
-
-        # Add order_id column to old databases if it does not exist
-        c.execute("ALTER TABLE reports ADD COLUMN order_id TEXT")
 
 
 
